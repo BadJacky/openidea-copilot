@@ -1,0 +1,44 @@
+id = "badjacky.copilot"
+name = "GitHub Copilot"
+version = "0.1.0"
+description = "GitHub Copilot inline code completions via the official @github/copilot-language-server (Zed-style LSP architecture)."
+authors = ["BadJacky"]
+homepage = "https://github.com/BadJacky/openidea-copilot"
+license = "MIT"
+categories = ["ai"]
+engines.openidea = "^1.14"
+wasm = "dist/plugin.wasm"
+activation = ["on-startup-finished", "on-command:*"]
+
+[capabilities]
+required = ["storage", "process:copilot-language-server"]
+optional = ["clipboard"]
+
+[[contributes.providers]]
+kinds = ["inline-completion"]
+languages = ["*"]
+
+[[contributes.commands]]
+id = "sign-in"
+title = "Copilot: Sign In"
+category = "GitHub Copilot"
+
+[[contributes.commands]]
+id = "sign-out"
+title = "Copilot: Sign Out"
+category = "GitHub Copilot"
+
+[[contributes.commands]]
+id = "status"
+title = "Copilot: Check Status"
+category = "GitHub Copilot"
+
+[[contributes.commands]]
+id = "toggle"
+title = "Copilot: Enable / Disable"
+category = "GitHub Copilot"
+
+[[contributes.commands]]
+id = "restart"
+title = "Copilot: Restart Language Server"
+category = "GitHub Copilot"
