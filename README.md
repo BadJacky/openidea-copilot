@@ -1,5 +1,7 @@
 # openidea-copilot
 
+English | [简体中文](README.zh-CN.md)
+
 GitHub Copilot inline code completion (ghost text) plugin for [OpenIDEA](https://github.com/l0ng-ai/openidea), following Zed's architecture by bridging the official `@github/copilot-language-server` over standard LSP (`textDocument/inlineCompletion`).
 
 ## Features
