@@ -441,11 +441,27 @@ impl<T: Transport> CopilotServer<T> {
                 self.read_buf.extend_from_slice(chunk.stdout.as_bytes());
             }
             if let Some(code) = chunk.status {
-                if self.read_buf.is_empty() {
-                    return Err(Error::Failed(format!(
-                        "copilot-language-server exited with status {code}"
-                    )));
+                // Drain any final complete messages before reporting exit.
+                while let Some(incoming) = try_pop_message(&mut self.read_buf)? {
+                    if let Some(resp_id) = incoming.get("id") {
+                        if incoming.get("method").is_none() && resp_id.as_i64() == Some(id) {
+                            if let Some(err) = incoming.get("error") {
+                                let err_code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                                let message = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown LSP error");
+                                return Err(Error::Failed(format!(
+                                    "LSP error ({err_code}): {message}"
+                                )));
+                            }
+                            return Ok(incoming.get("result").cloned().unwrap_or(Value::Null));
+                        }
+                    }
                 }
+                return Err(Error::Failed(format!(
+                    "copilot-language-server exited with status {code}"
+                )));
             }
         }
     }
@@ -487,7 +503,9 @@ pub fn try_pop_message(buf: &mut Vec<u8>) -> Result<Option<Value>, Error> {
 
     let len = content_length.ok_or_else(|| Error::Failed("missing Content-Length header".into()))?;
     let body_start = header_end + 4;
-    let total_len = body_start + len;
+    let total_len = body_start
+        .checked_add(len)
+        .ok_or_else(|| Error::Failed("Content-Length overflow".into()))?;
     if buf.len() < total_len {
         return Ok(None);
     }
@@ -759,6 +777,9 @@ pub(crate) mod tests {
 
         let mut bad_json = b"Content-Length: 3\r\n\r\n{{{".to_vec();
         assert!(try_pop_message(&mut bad_json).is_err());
+
+        let mut overflow = format!("Content-Length: {}\r\n\r\n", usize::MAX).into_bytes();
+        assert!(try_pop_message(&mut overflow).is_err());
     }
 
     #[test]
@@ -1174,5 +1195,32 @@ pub(crate) mod tests {
         }
         // Also cover CopilotServer::start() entry (fails on mock echo init, which is expected).
         assert!(CopilotServer::start().is_err());
+    }
+
+    #[test]
+    fn exits_promptly_when_process_dies_with_truncated_frame() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let transport = MockTransport::with_auto_reply(|msg, out| {
+            let Some(id) = msg.get("id").cloned() else {
+                return;
+            };
+            if msg["method"] == "initialize" {
+                out.push_back(Ok(Chunk {
+                    stdout: frame(&json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                    stderr: String::new(),
+                    status: None,
+                }));
+            } else {
+                // Process exits while leaving an incomplete frame in stdout.
+                out.push_back(Ok(Chunk {
+                    stdout: "Content-Length: 500\r\n\r\n{\"partial\":".into(),
+                    stderr: String::new(),
+                    status: Some(137),
+                }));
+            }
+        });
+        let mut server = CopilotServer::from_transport(transport).unwrap();
+        let err = server.sign_out(None).unwrap_err();
+        assert!(err.to_string().contains("exited with status 137"));
     }
 }

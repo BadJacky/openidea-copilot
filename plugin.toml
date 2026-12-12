@@ -1,11 +1,11 @@
 id = "badjacky.copilot"
 name = "GitHub Copilot"
-version = "0.1.0"
+version = "0.1.1"
 description = "GitHub Copilot inline code completions via the official @github/copilot-language-server (Zed-style LSP architecture)."
 authors = ["BadJacky"]
 homepage = "https://github.com/BadJacky/openidea-copilot"
 license = "MIT"
-change-notes = "0.1.0 — Initial release: GitHub Copilot inline completions via official @github/copilot-language-server, GitHub Device Flow sign-in, and dynamic status bar menu."
+change-notes = "0.1.1 — Fix Sign Out reporting false success when copilot-language-server is unavailable; improve dead-process recovery across commands, status bar refresh on restart failure, and truncated-frame exit handling. 0.1.0 — Initial release."
 categories = ["ai"]
 icon = "icon.svg"
 engines.openidea = "^1.14"

@@ -55,13 +55,49 @@ impl<T: Transport> CopilotPlugin<T> {
         Ok(self.server.as_mut().expect("server initialized"))
     }
 
+    fn is_dead_process_error(err: &Error) -> bool {
+        let msg = err.to_string();
+        msg.contains("already ended")
+            || msg.contains("stdin is closed")
+            || msg.contains("exited")
+            || msg.contains("Broken pipe")
+    }
+
+    fn with_server<R>(
+        &mut self,
+        mut op: impl FnMut(&mut CopilotServer<T>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        for attempt in 0..2 {
+            let server = self.ensure_server()?;
+            match op(server) {
+                Ok(v) => return Ok(v),
+                Err(e) if Self::is_dead_process_error(&e) => {
+                    self.server = None;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
     fn restart_server(&mut self) -> Result<(), Error> {
         let task = host::begin_task("Restarting GitHub Copilot...", true);
         if let Some(old) = self.server.take() {
             old.shutdown();
         }
         self.consecutive_failures = 0;
-        let server = (self.factory)()?;
+        self.auth_status = None;
+        let server = match (self.factory)() {
+            Ok(s) => s,
+            Err(e) => {
+                self.update_status_bar();
+                return Err(e);
+            }
+        };
         self.server = Some(server);
         if let Ok(status) = self.server.as_mut().unwrap().check_status(false, Some(&task)) {
             self.auth_status = Some(status);
@@ -138,7 +174,7 @@ impl<T: Transport> CopilotPlugin<T> {
 
     fn handle_sign_in(&mut self) -> Result<Option<String>, Error> {
         let task = host::begin_task("Signing in to GitHub Copilot...", true);
-        let prompt = self.ensure_server()?.sign_in(Some(&task))?;
+        let prompt = self.with_server(|s| s.sign_in(Some(&task)))?;
         match prompt {
             SignInPrompt::AlreadySignedIn { user } => {
                 self.auth_status = Some(AuthStatus::SignedIn { user: user.clone() });
@@ -156,11 +192,15 @@ impl<T: Transport> CopilotPlugin<T> {
                 verification_uri,
                 finish_command,
             } => {
-                let _ = host::copy_to_clipboard(&user_code);
+                let copied_suffix = if host::copy_to_clipboard(&user_code).is_ok() {
+                    " (copied to clipboard)"
+                } else {
+                    ""
+                };
                 let opened = host::confirm(
                     "Sign in to GitHub Copilot",
                     &format!(
-                        "Device code: {user_code} (copied to clipboard)\n\nOpen {verification_uri} in your browser to authorize?"
+                        "Device code: {user_code}{copied_suffix}\n\nOpen {verification_uri} in your browser to authorize?"
                     ),
                 )?;
                 if !opened {
@@ -168,11 +208,9 @@ impl<T: Transport> CopilotPlugin<T> {
                 }
                 let _ = host::open_url(&verification_uri);
 
-                let status = self.ensure_server()?.finish_sign_in(
-                    &user_code,
-                    finish_command.as_ref(),
-                    Some(&task),
-                )?;
+                let status = self.with_server(|s| {
+                    s.finish_sign_in(&user_code, finish_command.as_ref(), Some(&task))
+                })?;
                 self.auth_status = Some(status.clone());
                 self.update_status_bar();
 
@@ -207,7 +245,7 @@ impl<T: Transport> CopilotPlugin<T> {
 
     fn handle_status(&mut self) -> Result<Option<String>, Error> {
         let task = host::begin_task("Checking GitHub Copilot status...", true);
-        let status = self.ensure_server()?.check_status(false, Some(&task))?;
+        let status = self.with_server(|s| s.check_status(false, Some(&task)))?;
         self.auth_status = Some(status.clone());
         self.update_status_bar();
 
@@ -230,9 +268,7 @@ impl<T: Transport> CopilotPlugin<T> {
 
     fn handle_sign_out(&mut self) -> Result<Option<String>, Error> {
         let task = host::begin_task("Signing out of GitHub Copilot...", true);
-        if let Some(server) = self.server.as_mut() {
-            server.sign_out(Some(&task))?;
-        }
+        self.with_server(|s| s.sign_out(Some(&task)))?;
         self.auth_status = Some(AuthStatus::NotSignedIn);
         self.update_status_bar();
         host::notify(
@@ -386,10 +422,7 @@ impl<T: Transport> Providers for CopilotPlugin<T> {
                 Err(e) => {
                     let msg = e.to_string();
                     host::log(LogLevel::Warn, &format!("[copilot] inlineCompletion failed: {msg}"));
-                    let dead = msg.contains("already ended")
-                        || msg.contains("stdin is closed")
-                        || msg.contains("exited")
-                        || msg.contains("Broken pipe");
+                    let dead = Self::is_dead_process_error(&e);
                     if dead {
                         self.server = None;
                         if attempt == 0 {
@@ -812,5 +845,35 @@ mod tests {
         let mut p_dead = CopilotPlugin::with_factory(always_dead_factory);
         assert!(p_dead.inline_completion(&doc, Position::new(0, 1)).is_none());
         assert_eq!(p_dead.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn sign_out_fails_when_server_unavailable_and_does_not_report_signed_out() {
+        let host = MockHost::install();
+        let mut plugin = CopilotPlugin::with_factory(mock_server_missing_binary);
+        plugin.activate(&host.context("badjacky.copilot")).unwrap();
+        let before_notifs = host.notifications().len();
+
+        let err = plugin.run_command("sign-out", &host.invocation(), None).unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+        assert_ne!(plugin.auth_status, Some(AuthStatus::NotSignedIn));
+        assert_eq!(host.status_items()[STATUS_ITEM_ID].text, "Copilot");
+        assert!(host.notifications()[before_notifs..]
+            .iter()
+            .all(|n| !n.body.contains("Signed out")));
+    }
+
+    #[test]
+    fn restart_failure_clears_stale_auth_status_and_updates_status_bar() {
+        let host = MockHost::install();
+        let mut plugin = CopilotPlugin::with_factory(mock_server_missing_binary);
+        plugin.auth_status = Some(AuthStatus::SignedIn { user: Some("jacky".into()) });
+        plugin.update_status_bar();
+        assert_eq!(host.status_items()[STATUS_ITEM_ID].text, "Copilot (jacky)");
+
+        let err = plugin.run_command("restart", &host.invocation(), None).unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+        assert_eq!(plugin.auth_status, None);
+        assert_eq!(host.status_items()[STATUS_ITEM_ID].text, "Copilot");
     }
 }
