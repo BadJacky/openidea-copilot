@@ -1,20 +1,34 @@
 id = "badjacky.copilot"
 name = "GitHub Copilot"
-version = "0.1.1"
-description = "GitHub Copilot inline code completions via the official @github/copilot-language-server (Zed-style LSP architecture)."
+version = "0.2.0"
+description = "GitHub Copilot inline code completions and Copilot Chat (sidebar & popup) via the official @github/copilot-language-server (Zed-style LSP architecture)."
 authors = ["BadJacky"]
 homepage = "https://github.com/BadJacky/openidea-copilot"
 license = "MIT"
-change-notes = "0.1.1 — Fix Sign Out reporting false success when copilot-language-server is unavailable; improve dead-process recovery across commands, status bar refresh on restart failure, and truncated-frame exit handling. 0.1.0 — Initial release."
+change-notes = "0.2.0 — Add Copilot Chat sidebar and quick popup dialog with streaming Markdown, stop button, Ask / Agent / Bypass permission modes (Agent edits shown as a diff and confirmed), persisted conversation history, workspace-aware search, inline @file:line pills with click-to-jump, and model/pricing selector. 0.1.1 — Fix Sign Out false success and harden process recovery. 0.1.0 — Initial release."
 categories = ["ai"]
 icon = "icon.svg"
-engines.openidea = "^1.14"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
-activation = ["on-startup-finished", "on-command:*"]
+activation = ["on-startup-finished", "on-command:*", "on-view:chat"]
 
 [capabilities]
-required = ["storage", "process:copilot-language-server"]
-optional = ["clipboard"]
+required = ["storage", "events", "editor.read", "project.read", "process:copilot-language-server"]
+optional = ["clipboard", "project.write"]
+
+[[contributes.views]]
+id = "chat"
+title = "Copilot Chat"
+location = "right"
+icon = "icon.svg"
+web = "web/chat.html"
+
+[[contributes.dialogs]]
+id = "chat-popup"
+title = "GitHub Copilot Chat"
+web = "web/chat.html"
+width = 680
+height = 560
 
 [[contributes.providers]]
 kinds = ["inline-completion"]
@@ -41,6 +55,29 @@ title = "Copilot: Enable / Disable"
 category = "GitHub Copilot"
 
 [[contributes.commands]]
+id = "open-chat-popup"
+title = "Copilot: Quick Chat (Popup)"
+category = "GitHub Copilot"
+
+[[contributes.commands]]
+id = "open-chat"
+title = "Copilot: Open Chat Sidebar"
+category = "GitHub Copilot"
+
+[[contributes.commands]]
+id = "ask-selection"
+title = "Copilot: Ask About Selection"
+category = "GitHub Copilot"
+
+[[contributes.commands]]
 id = "restart"
 title = "Copilot: Restart Language Server"
 category = "GitHub Copilot"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "ask-selection"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "open-chat"

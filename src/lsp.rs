@@ -8,12 +8,97 @@ use serde_json::{json, Value};
 
 const SERVER_BINARY: &str = "copilot-language-server";
 
+/// Chat permission mode, mapped onto the server's `chatMode` + `needToolCallConfirmation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatMode {
+    /// Read-only Q&A: no file edits.
+    #[default]
+    Ask,
+    /// Agent that may edit files, each edit shown as a diff and confirmed by the user.
+    Agent,
+    /// Agent that applies edits without asking (terminal and credential files stay blocked).
+    Bypass,
+}
+
+impl ChatMode {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "agent" => Self::Agent,
+            "bypass" => Self::Bypass,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Agent => "agent",
+            Self::Bypass => "bypass",
+        }
+    }
+}
+
+const READ_ONLY_TOOLS: &[&str] = &[
+    "read_file",
+    "grep_search",
+    "file_search",
+    "list_dir",
+    "list_code_usages",
+    "semantic_search",
+];
+
+const EDIT_TOOLS: &[&str] = &[
+    "insert_edit_into_file",
+    "create_file",
+    "replace_string_in_file",
+    "multi_replace_string_in_file",
+    "apply_patch",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthStatus {
     SignedIn { user: Option<String> },
     NotSignedIn,
     NotAuthorized { user: Option<String> },
     Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatModel {
+    pub id: String,
+    pub name: String,
+    pub vendor: Option<String>,
+    pub category: Option<String>,
+    pub price_label: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatReply {
+    pub conversation_id: String,
+    pub model_name: Option<String>,
+    pub credits: Option<String>,
+    pub text: String,
+}
+
+const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone)]
+pub struct PendingChat {
+    pub req_id: i64,
+    pub token: String,
+    pub fallback_conversation_id: Option<String>,
+    pub full_text: String,
+    pub last_round_id: Option<i64>,
+    pub progress_error: Option<String>,
+    pub last_activity: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatPollOutcome {
+    Pending { deltas: Vec<String> },
+    Done { deltas: Vec<String>, reply: ChatReply },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +145,9 @@ pub struct CopilotServer<T: Transport = HostTransport> {
     next_id: i64,
     read_buf: Vec<u8>,
     open_docs: HashMap<String, i64>,
+    workspace_folders: Vec<String>,
     pending_cancel_id: Option<i64>,
+    mode: ChatMode,
 }
 
 impl CopilotServer<HostTransport> {
@@ -74,16 +161,61 @@ impl CopilotServer<HostTransport> {
 
 impl<T: Transport> CopilotServer<T> {
     pub fn from_transport(transport: T) -> Result<Self, Error> {
+        let initial_folders = current_host_project_roots();
         let mut server = Self {
             transport,
             next_id: 1,
             read_buf: Vec::with_capacity(8192),
             open_docs: HashMap::new(),
+            workspace_folders: initial_folders,
             pending_cancel_id: None,
+            mode: ChatMode::Ask,
         };
         server.initialize()?;
         host::log(LogLevel::Info, "[copilot] copilot-language-server initialized");
         Ok(server)
+    }
+
+    pub fn sync_workspace_folders(&mut self, roots: &[String]) {
+        let mut unique: Vec<String> = Vec::new();
+        for r in roots {
+            let clean = r.trim_end_matches('/').to_owned();
+            if !clean.is_empty() && !unique.contains(&clean) {
+                unique.push(clean);
+            }
+        }
+        let added: Vec<Value> = unique
+            .iter()
+            .filter(|r| !self.workspace_folders.contains(r))
+            .map(|r| workspace_folder_json(r))
+            .collect();
+        let removed: Vec<Value> = self
+            .workspace_folders
+            .iter()
+            .filter(|r| !unique.contains(r))
+            .map(|r| workspace_folder_json(r))
+            .collect();
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        host::log(
+            LogLevel::Info,
+            &format!(
+                "[copilot] sync workspaceFolders added={} removed={}",
+                added.len(),
+                removed.len()
+            ),
+        );
+        self.workspace_folders = unique;
+        let _ = self.send_notification(
+            "workspace/didChangeWorkspaceFolders",
+            json!({
+                "event": {
+                    "added": added,
+                    "removed": removed
+                }
+            }),
+        );
     }
 
     pub fn shutdown(mut self) {
@@ -92,21 +224,35 @@ impl<T: Transport> CopilotServer<T> {
     }
 
     fn initialize(&mut self) -> Result<(), Error> {
+        let root_uri = self
+            .workspace_folders
+            .first()
+            .map(|p| Value::String(path_to_file_uri(p)))
+            .unwrap_or(Value::Null);
+        let folders_json: Vec<Value> = self
+            .workspace_folders
+            .iter()
+            .map(|p| workspace_folder_json(p))
+            .collect();
         let params = json!({
             "processId": Value::Null,
             "clientInfo": {
                 "name": "OpenIDEA",
                 "version": "0.1.59"
             },
-            "rootUri": Value::Null,
+            "rootUri": root_uri,
+            "workspaceFolders": if folders_json.is_empty() { Value::Null } else { Value::Array(folders_json) },
             "capabilities": {
+                "window": {
+                    "workDoneProgress": true
+                },
                 "textDocument": {
                     "inlineCompletion": {
                         "dynamicRegistration": false
                     }
                 },
                 "workspace": {
-                    "workspaceFolders": false
+                    "workspaceFolders": true
                 }
             },
             "initializationOptions": {
@@ -124,7 +270,49 @@ impl<T: Transport> CopilotServer<T> {
         let _ = self.request("initialize", params, Duration::from_millis(4000), None)?;
         self.send_notification("initialized", json!({}))?;
         self.send_notification("workspace/didChangeConfiguration", json!({ "settings": {} }))?;
+        self.register_client_tools();
         Ok(())
+    }
+
+    /// Registers the client-side file tools the server delegates Agent edits to.
+    /// Fire-and-forget: the response is not needed, and older servers may not support it.
+    fn register_client_tools(&mut self) {
+        let prop = |desc: &str| json!({ "type": "string", "description": desc });
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "conversation/registerTools",
+            "params": { "tools": [
+                {
+                    "name": "insert_edit_into_file",
+                    "description": "Write the full new content of an existing workspace file.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "filePath": prop("The absolute path of the file to edit."),
+                            "code": prop("The full new content of the file."),
+                            "explanation": prop("A short explanation of the edit.")
+                        },
+                        "required": ["filePath", "code"]
+                    }
+                },
+                {
+                    "name": "create_file",
+                    "description": "Create a new workspace file with the given content.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "filePath": prop("The absolute path of the file to create."),
+                            "content": prop("The content of the new file.")
+                        },
+                        "required": ["filePath", "content"]
+                    }
+                }
+            ] }
+        });
+        let _ = self.write_message(&msg);
     }
 
     pub fn check_status(
@@ -212,6 +400,320 @@ impl<T: Transport> CopilotServer<T> {
 
     pub fn sign_out(&mut self, task: Option<&Task>) -> Result<(), Error> {
         let _ = self.request("signOut", json!({}), Duration::from_secs(10), task)?;
+        Ok(())
+    }
+
+    pub fn list_chat_models(&mut self, task: Option<&Task>) -> Result<Vec<ChatModel>, Error> {
+        if let Ok(meta) = self.request(
+            "copilot/models/getModelMetadataList",
+            json!({}),
+            Duration::from_secs(10),
+            task,
+        ) {
+            let models = parse_model_metadata_list(&meta);
+            if models.len() > 1 {
+                return Ok(models);
+            }
+        }
+        let res = self.request("copilot/models", json!({}), Duration::from_secs(10), task)?;
+        Ok(parse_chat_models(&res))
+    }
+
+    pub fn chat_start(
+        &mut self,
+        conversation_id: Option<&str>,
+        prior_turns: &[(String, String)],
+        message: &str,
+        model: &str,
+        mode: ChatMode,
+    ) -> Result<PendingChat, Error> {
+        if let Some(old_id) = self.pending_cancel_id.take() {
+            let _ = self.send_notification("$/cancelRequest", json!({ "id": old_id }));
+        }
+        self.mode = mode;
+        let req_id = self.next_id;
+        self.next_id += 1;
+        let token = format!("openidea-chat-{req_id}");
+        let ws_folder = self.workspace_folders.first().map(|p| path_to_file_uri(p));
+        let ws_folders: Vec<Value> = self
+            .workspace_folders
+            .iter()
+            .map(|p| workspace_folder_json(p))
+            .collect();
+
+        let (method, mut params) = match conversation_id {
+            None => {
+                let mut turns: Vec<Value> = prior_turns
+                    .iter()
+                    .map(|(req, resp)| json!({ "request": req, "response": resp }))
+                    .collect();
+                turns.push(json!({ "request": message }));
+                (
+                    "conversation/create",
+                    json!({
+                        "workDoneToken": token,
+                        "turns": turns,
+                        "model": model,
+                        "modelInfo": { "id": model },
+                        "capabilities": { "allSkills": true },
+                        "source": "panel"
+                    }),
+                )
+            }
+            Some(cid) => (
+                "conversation/turn",
+                json!({
+                    "workDoneToken": token,
+                    "conversationId": cid,
+                    "message": message,
+                    "model": model,
+                    "modelInfo": { "id": model },
+                    "source": "panel"
+                }),
+            ),
+        };
+        if let Some(obj) = params.as_object_mut() {
+            if let Some(wf) = ws_folder {
+                obj.insert("workspaceFolder".into(), Value::String(wf));
+            }
+            if !ws_folders.is_empty() {
+                obj.insert("workspaceFolders".into(), Value::Array(ws_folders));
+            }
+            let protocol_mode = if mode == ChatMode::Ask { "Ask" } else { "Agent" };
+            obj.insert("chatMode".into(), Value::String(protocol_mode.into()));
+            obj.insert("needToolCallConfirmation".into(), Value::Bool(mode != ChatMode::Bypass));
+        }
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params
+        });
+        host::log(
+            LogLevel::Info,
+            &format!(
+                "[copilot] chat_start method={method} model={model} mode={} id={req_id} workspaces={:?}",
+                mode.as_str(),
+                self.workspace_folders
+            ),
+        );
+        self.write_message(&msg)?;
+        Ok(PendingChat {
+            req_id,
+            token,
+            fallback_conversation_id: conversation_id.map(ToOwned::to_owned),
+            full_text: String::new(),
+            last_round_id: None,
+            progress_error: None,
+            last_activity: Instant::now(),
+        })
+    }
+
+    pub fn chat_poll(&mut self, pending: &mut PendingChat) -> Result<ChatPollOutcome, Error> {
+        let mut exit_status = None;
+        for _ in 0..8 {
+            let chunk = self.transport.poll(65536)?;
+            if !chunk.stderr.is_empty() {
+                host::log(
+                    LogLevel::Debug,
+                    &format!("[copilot-lsp stderr] {}", chunk.stderr.trim()),
+                );
+            }
+            if !chunk.stdout.is_empty() {
+                pending.last_activity = Instant::now();
+                self.read_buf.extend_from_slice(chunk.stdout.as_bytes());
+            }
+            if chunk.status.is_some() {
+                exit_status = chunk.status;
+                break;
+            }
+            if chunk.stdout.is_empty() {
+                break;
+            }
+        }
+
+        let mut deltas = Vec::new();
+        while let Some(incoming) = try_pop_message(&mut self.read_buf)? {
+            if let Some(resp_id) = incoming.get("id") {
+                if incoming.get("method").is_some() {
+                    self.handle_server_request(resp_id, &incoming);
+                    continue;
+                }
+                if resp_id.as_i64() == Some(pending.req_id) {
+                    if let Some(err) = incoming.get("error") {
+                        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                        let message = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown LSP error");
+                        return Err(Error::Failed(format!("LSP error ({code}): {message}")));
+                    }
+                    let res = incoming.get("result").cloned().unwrap_or(Value::Null);
+                    let cid = res
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or_else(|| pending.fallback_conversation_id.clone())
+                        .ok_or_else(|| Error::Failed("missing conversationId in chat response".into()))?;
+                    let model_name = res
+                        .get("modelName")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let credits = res.get("credits").and_then(|v| match v {
+                        Value::String(s) if !s.is_empty() => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    });
+                    if let Some(err_msg) = pending.progress_error.take() {
+                        if pending.full_text.is_empty() {
+                            return Err(Error::Failed(err_msg));
+                        }
+                        let note = format!("\n\n> ⚠️ {err_msg}");
+                        pending.full_text.push_str(&note);
+                        deltas.push(note);
+                    }
+                    if pending.full_text.is_empty() {
+                        host::log(
+                            LogLevel::Warn,
+                            &format!("[copilot] chat_done with empty text; result={res}"),
+                        );
+                    }
+                    return Ok(ChatPollOutcome::Done {
+                        deltas,
+                        reply: ChatReply {
+                            conversation_id: cid,
+                            model_name,
+                            credits,
+                            text: pending.full_text.clone(),
+                        },
+                    });
+                }
+            } else if incoming.get("method").and_then(Value::as_str) == Some("$/progress") {
+                if let Some(p) = incoming.get("params") {
+                    if let Some(err_msg) = extract_progress_error(p, &pending.token) {
+                        host::log(LogLevel::Warn, &format!("[copilot] $/progress error: {err_msg}"));
+                        pending.progress_error = Some(err_msg);
+                    }
+                    if let Some((round_id, mut delta)) = extract_progress_delta_with_round(p, &pending.token) {
+                        if let Some(rid) = round_id {
+                            if pending.last_round_id.is_some()
+                                && pending.last_round_id != Some(rid)
+                                && !pending.full_text.is_empty()
+                                && !pending.full_text.ends_with("\n\n")
+                                && !delta.starts_with('\n')
+                            {
+                                let sep = if pending.full_text.ends_with('\n') { "\n" } else { "\n\n" };
+                                delta.insert_str(0, sep);
+                            }
+                            pending.last_round_id = Some(rid);
+                        }
+                        pending.full_text.push_str(&delta);
+                        deltas.push(delta);
+                    }
+                }
+            }
+        }
+
+        if let Some(code) = exit_status {
+            return Err(Error::Failed(format!(
+                "copilot-language-server exited with status {code}"
+            )));
+        }
+        if pending.last_activity.elapsed() >= CHAT_IDLE_TIMEOUT {
+            self.chat_cancel(pending.req_id);
+            return Err(Error::Failed(format!(
+                "Copilot chat timed out after {}s with no response.",
+                CHAT_IDLE_TIMEOUT.as_secs()
+            )));
+        }
+        Ok(ChatPollOutcome::Pending { deltas })
+    }
+
+    pub fn chat_cancel(&mut self, req_id: i64) {
+        let _ = self.send_notification("$/cancelRequest", json!({ "id": req_id }));
+    }
+
+    #[cfg(test)]
+    pub fn chat_send(
+        &mut self,
+        conversation_id: Option<&str>,
+        message: &str,
+        model: &str,
+        task: Option<&Task>,
+        mut on_delta: impl FnMut(&str),
+    ) -> Result<ChatReply, Error> {
+        let token = format!("openidea-chat-{}", self.next_id);
+        let (method, params) = match conversation_id {
+            None => (
+                "conversation/create",
+                json!({
+                    "workDoneToken": token,
+                    "turns": [{ "request": message }],
+                    "model": model,
+                    "capabilities": { "allSkills": true },
+                    "source": "panel"
+                }),
+            ),
+            Some(cid) => (
+                "conversation/turn",
+                json!({
+                    "workDoneToken": token,
+                    "conversationId": cid,
+                    "message": message,
+                    "model": model,
+                    "source": "panel"
+                }),
+            ),
+        };
+
+        let mut full_text = String::new();
+        let res = self.request_with_progress(
+            method,
+            params,
+            Duration::from_secs(120),
+            task,
+            Some(&token),
+            &mut |delta| {
+                full_text.push_str(delta);
+                on_delta(delta);
+            },
+        )?;
+
+        let cid = res
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| conversation_id.map(ToOwned::to_owned))
+            .ok_or_else(|| Error::Failed(format!("missing conversationId in {method} response")))?;
+        let model_name = res
+            .get("modelName")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let credits = res.get("credits").and_then(|v| match v {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+
+        Ok(ChatReply {
+            conversation_id: cid,
+            model_name,
+            credits,
+            text: full_text,
+        })
+    }
+
+    pub fn destroy_conversation(
+        &mut self,
+        conversation_id: &str,
+        task: Option<&Task>,
+    ) -> Result<(), Error> {
+        let _ = self.request(
+            "conversation/destroy",
+            json!({ "conversationId": conversation_id }),
+            Duration::from_secs(10),
+            task,
+        )?;
         Ok(())
     }
 
@@ -339,6 +841,18 @@ impl<T: Transport> CopilotServer<T> {
         timeout: Duration,
         task: Option<&Task>,
     ) -> Result<Value, Error> {
+        self.request_with_progress(method, params, timeout, task, None, &mut |_| {})
+    }
+
+    fn request_with_progress(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        task: Option<&Task>,
+        progress_token: Option<&str>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<Value, Error> {
         // Cancel any previously abandoned request now that we are in a fresh, non-cancelled call.
         if let Some(old_id) = self.pending_cancel_id.take() {
             let _ = self.send_notification("$/cancelRequest", json!({ "id": old_id }));
@@ -380,7 +894,13 @@ impl<T: Transport> CopilotServer<T> {
                     }
                     seen_msgs.push(format!("resp#{resp_id}"));
                 } else if let Some(m) = incoming.get("method").and_then(Value::as_str) {
-                    if seen_msgs.len() < 8 {
+                    if m == "$/progress" {
+                        if let (Some(expected), Some(p)) = (progress_token, incoming.get("params")) {
+                            if let Some(delta) = extract_progress_delta(p, expected) {
+                                on_delta(&delta);
+                            }
+                        }
+                    } else if seen_msgs.len() < 8 {
                         seen_msgs.push(m.to_owned());
                     }
                 }
@@ -468,6 +988,7 @@ impl<T: Transport> CopilotServer<T> {
 
     fn handle_server_request(&mut self, id: &Value, msg: &Value) {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        host::log(LogLevel::Info, &format!("[copilot] server request: {method}"));
         let reply = match method {
             "workspace/configuration" => {
                 let count = msg
@@ -478,10 +999,133 @@ impl<T: Transport> CopilotServer<T> {
                     .unwrap_or(1);
                 Value::Array(vec![json!({}); count])
             }
+            "workspace/workspaceFolders" => Value::Array(
+                self.workspace_folders
+                    .iter()
+                    .map(|p| workspace_folder_json(p))
+                    .collect(),
+            ),
             "window/showDocument" => json!({ "success": false }),
+            "conversation/context" => json!([{}, null]),
+            "conversation/invokeClientToolConfirmation" => {
+                // The server asks on sensitive targets (files outside the workspace, its own
+                // token files under `github-copilot/`). Decide by the current chat mode.
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let decision = if tool_confirmation_allowed(self.mode, &params) { "accept" } else { "dismiss" };
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                host::log(
+                    LogLevel::Info,
+                    &format!(
+                        "[copilot] tool confirmation name={tool_name:?} mode={} -> {decision}",
+                        self.mode.as_str()
+                    ),
+                );
+                json!([{ "result": decision }, null])
+            }
+            "conversation/invokeClientTool" => {
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let (ok, text) = self.run_client_tool(&params);
+                json!([{
+                    "content": [{ "value": text }],
+                    "status": if ok { "success" } else { "error" }
+                }, null])
+            }
             _ => Value::Null,
         };
         let _ = self.send_response(id, reply);
+    }
+
+    /// Executes a client tool delegated by the server. Returns (success, text for the model).
+    fn run_client_tool(&self, params: &Value) -> (bool, String) {
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let input = params.get("input").cloned().unwrap_or(Value::Null);
+        let path = input.get("filePath").and_then(Value::as_str).unwrap_or("");
+        let new_text = match name {
+            "insert_edit_into_file" => input.get("code").and_then(Value::as_str),
+            "create_file" => input.get("content").and_then(Value::as_str),
+            _ => {
+                return (false, format!("Tool `{name}` is not available in OpenIDEA."));
+            }
+        };
+        let Some(new_text) = new_text else {
+            return (false, format!("Tool `{name}` called without file content."));
+        };
+        if self.mode == ChatMode::Ask {
+            return (false, "File edits are disabled in Ask (read-only) mode. Describe the change in your reply instead.".into());
+        }
+        if is_credential_path(path) {
+            return (false, "Editing GitHub Copilot credential files is not allowed.".into());
+        }
+        if !self.is_inside_workspace(path) {
+            return (false, format!("`{path}` is outside the open workspace; only workspace files can be edited."));
+        }
+        let Some(project) = host::project_of(path) else {
+            return (false, format!("No open project contains `{path}`."));
+        };
+        let old_text = project.read_file(path).ok();
+        if old_text.as_deref() == Some(new_text) {
+            return (true, new_text.to_owned());
+        }
+
+        if self.mode == ChatMode::Agent && !confirm_file_edit(path, old_text.as_deref(), new_text) {
+            host::log(LogLevel::Info, &format!("[copilot] user rejected edit to {path}"));
+            return (false, "The user rejected this edit. Do not retry it; ask what they want instead.".into());
+        }
+
+        match project.write_file(path, new_text) {
+            Ok(()) => {
+                host::log(LogLevel::Info, &format!("[copilot] {name} wrote {path} ({} bytes)", new_text.len()));
+                (true, new_text.to_owned())
+            }
+            Err(Error::Denied(_)) => (
+                false,
+                "OpenIDEA denied the write: grant the optional `project.write` permission to GitHub Copilot in Settings › Plugins.".into(),
+            ),
+            Err(e) => (false, format!("Failed to write `{path}`: {e}")),
+        }
+    }
+
+    fn is_inside_workspace(&self, path: &str) -> bool {
+        self.workspace_folders
+            .iter()
+            .any(|root| path.starts_with(&format!("{}/", root.trim_end_matches('/'))))
+    }
+}
+
+fn is_credential_path(path: &str) -> bool {
+    path.contains("/github-copilot/") || path.ends_with("/github-copilot")
+}
+
+/// Shows the edit in the diff viewer and asks the user to apply it.
+fn confirm_file_edit(path: &str, old_text: Option<&str>, new_text: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let diff = openidea_plugin::FileDiff {
+        left: old_text.map(ToOwned::to_owned),
+        right: Some(new_text.to_owned()),
+        left_label: Some(if old_text.is_some() { "Current".into() } else { "(new file)".into() }),
+        right_label: Some("Copilot".into()),
+        title: Some(format!("Copilot edit: {name}")),
+    };
+    let _ = host::open_file_diff(&diff, Some(name));
+    let old_lines = old_text.map(|t| t.lines().count()).unwrap_or(0);
+    let new_lines = new_text.lines().count();
+    let verb = if old_text.is_some() { "edit" } else { "create" };
+    let body = format!(
+        "Copilot wants to {verb} this file:\n\n{path}\n\n{old_lines} → {new_lines} lines. The diff is open in the editor.\n\nApply this change?"
+    );
+    host::confirm("Apply Copilot edit?", &body).unwrap_or(false)
+}
+
+impl<T: Transport> CopilotServer<T> {
+    #[cfg(test)]
+    pub fn set_test_state(&mut self, mode: ChatMode, folders: &[&str]) {
+        self.mode = mode;
+        self.workspace_folders = folders.iter().map(|s| s.to_string()).collect();
+    }
+
+    #[cfg(test)]
+    pub fn run_client_tool_for_test(&self, params: &Value) -> (bool, String) {
+        self.run_client_tool(params)
     }
 }
 
@@ -519,6 +1163,278 @@ pub fn try_pop_message(buf: &mut Vec<u8>) -> Result<Option<Value>, Error> {
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+pub fn parse_model_metadata_list(val: &Value) -> Vec<ChatModel> {
+    let mut models = vec![ChatModel {
+        id: "auto".into(),
+        name: "Auto".into(),
+        vendor: Some("GitHub Copilot".into()),
+        category: Some("auto".into()),
+        price_label: "Auto (-10%)".into(),
+        is_default: true,
+    }];
+
+    let Some(arr) = val.get("models").and_then(Value::as_array) else {
+        return models;
+    };
+
+    let mut seen_ids = std::collections::HashSet::new();
+    seen_ids.insert("auto".to_owned());
+
+    for item in arr {
+        let is_chat = item
+            .get("capabilities")
+            .and_then(|c| c.get("type"))
+            .and_then(Value::as_str)
+            == Some("chat");
+        if !is_chat {
+            continue;
+        }
+        // copilot-language-server rejects chat requests for models with model_picker_enabled != true.
+        if item.get("model_picker_enabled").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        // Skip policy-disabled models so users only pick models their plan can invoke.
+        if item
+            .get("policy")
+            .and_then(|p| p.get("state"))
+            .and_then(Value::as_str)
+            == Some("disabled")
+        {
+            continue;
+        }
+        let category = item
+            .get("model_picker_category")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if category.is_none() {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen_ids.insert(id.to_owned()) {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_owned();
+        let vendor = item
+            .get("vendor")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let price_label = format_price_label(item);
+
+        models.push(ChatModel {
+            id: id.to_owned(),
+            name,
+            vendor,
+            category,
+            price_label,
+            is_default: false,
+        });
+    }
+
+    models
+}
+
+fn format_price_label(item: &Value) -> String {
+    let billing = item.get("billing");
+    if let Some(mult) = billing.and_then(|b| b.get("multiplier")).and_then(Value::as_f64) {
+        if mult == 0.0 {
+            return "0x (Free)".into();
+        }
+        return format!("{mult}x");
+    }
+    if let Some(tp) = billing
+        .and_then(|b| b.get("token_prices").or_else(|| b.get("tokenPrices")))
+        .and_then(|p| p.get("default"))
+    {
+        let inp = tp
+            .get("input_price")
+            .or_else(|| tp.get("inputPrice"))
+            .and_then(Value::as_f64);
+        let out = tp
+            .get("output_price")
+            .or_else(|| tp.get("outputPrice"))
+            .and_then(Value::as_f64);
+        if let (Some(i), Some(o)) = (inp, out) {
+            if i == 0.0 && o == 0.0 {
+                return "Free (0x)".into();
+            }
+            let tier = item
+                .get("model_picker_price_category")
+                .or_else(|| item.get("modelPickerPriceCategory"))
+                .and_then(Value::as_str)
+                .map(|s| match s {
+                    "low" => "Low · ",
+                    "medium" => "Med · ",
+                    "high" => "High · ",
+                    _ => "",
+                })
+                .unwrap_or("");
+            return format!("{tier}{}/{}/1M", format_num(i), format_num(o));
+        }
+    }
+    item.get("model_picker_price_category")
+        .or_else(|| item.get("modelPickerPriceCategory"))
+        .and_then(Value::as_str)
+        .unwrap_or("Standard")
+        .to_owned()
+}
+
+fn format_num(v: f64) -> String {
+    if (v.fract()).abs() < 1e-6 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+pub fn parse_chat_models(val: &Value) -> Vec<ChatModel> {
+    let mut models = Vec::new();
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            let has_chat_scope = item
+                .get("scopes")
+                .and_then(Value::as_array)
+                .map(|s| s.iter().any(|v| v.as_str() == Some("chat-panel")))
+                .unwrap_or(false);
+            if !has_chat_scope {
+                continue;
+            }
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = item
+                .get("modelName")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_owned();
+            let is_default = item
+                .get("isChatDefault")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let price_label = if id == "auto" {
+                "Auto (-10%)".into()
+            } else {
+                format_price_label(item)
+            };
+            models.push(ChatModel {
+                id: id.to_owned(),
+                name,
+                vendor: item
+                    .get("vendor")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                category: item
+                    .get("modelPickerCategory")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                price_label,
+                is_default,
+            });
+        }
+    }
+    if models.is_empty() {
+        models.push(ChatModel {
+            id: "auto".into(),
+            name: "Auto".into(),
+            vendor: Some("GitHub Copilot".into()),
+            category: Some("auto".into()),
+            price_label: "Auto (-10%)".into(),
+            is_default: true,
+        });
+    }
+    models
+}
+
+pub fn extract_progress_delta(params: &Value, expected_token: &str) -> Option<String> {
+    extract_progress_delta_with_round(params, expected_token).map(|(_, s)| s)
+}
+
+fn tool_confirmation_allowed(mode: ChatMode, params: &Value) -> bool {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("tool");
+    let input = params.get("input").map(|v| v.to_string()).unwrap_or_default();
+    // Hard rules for every mode: never touch Copilot's own credentials, never run unknown
+    // or terminal tools (only read-only and file-edit tools are supported).
+    if input.contains("/github-copilot/") {
+        return false;
+    }
+    let read_only = READ_ONLY_TOOLS.contains(&name);
+    let edit = EDIT_TOOLS.contains(&name);
+    match mode {
+        ChatMode::Bypass => read_only || edit,
+        // Agent edits are confirmed with a diff when the client tool runs.
+        ChatMode::Agent if edit => true,
+        ChatMode::Ask if edit => false,
+        _ if !read_only => false,
+        _ => {
+            let title = params.get("title").and_then(Value::as_str).unwrap_or("Copilot tool request");
+            let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+            let body = format!(
+                "Copilot wants to run `{name}`.\n\n{message}\n\nInput: {}\n\nAllow this once?",
+                input.chars().take(400).collect::<String>()
+            );
+            host::confirm(title, &body).unwrap_or(false)
+        }
+    }
+}
+
+fn extract_progress_error(params: &Value, expected_token: &str) -> Option<String> {
+    let token = params.get("token").and_then(Value::as_str)?;
+    if token != expected_token {
+        return None;
+    }
+    let val = params.get("value")?;
+    let err = val.get("error")?;
+    if let Some(s) = err.as_str() {
+        return (!s.is_empty()).then(|| s.to_owned());
+    }
+    if let Some(msg) = err.get("message").and_then(Value::as_str) {
+        return (!msg.is_empty()).then(|| msg.to_owned());
+    }
+    if err.is_null() || err.as_object().is_some_and(|o| o.is_empty()) {
+        return None;
+    }
+    Some(err.to_string())
+}
+
+fn extract_progress_delta_with_round(params: &Value, expected_token: &str) -> Option<(Option<i64>, String)> {
+    let token = params.get("token").and_then(Value::as_str)?;
+    if token != expected_token {
+        return None;
+    }
+    let val = params.get("value")?;
+    if val.get("kind").and_then(Value::as_str) != Some("report") {
+        return None;
+    }
+    let mut chunk = String::new();
+    let mut round_id = None;
+    if let Some(reply) = val.get("reply").and_then(Value::as_str) {
+        chunk.push_str(reply);
+    }
+    if let Some(rounds) = val.get("editAgentRounds").and_then(Value::as_array) {
+        for round in rounds {
+            if let Some(rid) = round.get("roundId").and_then(Value::as_i64) {
+                if round_id.is_some() && round_id != Some(rid) && !chunk.is_empty() && !chunk.ends_with('\n') {
+                    chunk.push_str("\n\n");
+                }
+                round_id = Some(rid);
+            }
+            if let Some(reply) = round.get("reply").and_then(Value::as_str) {
+                chunk.push_str(reply);
+            }
+        }
+    }
+    if chunk.is_empty() {
+        None
+    } else {
+        Some((round_id, chunk))
+    }
 }
 
 pub fn parse_auth_status(val: &Value) -> AuthStatus {
@@ -572,6 +1488,30 @@ fn parse_range(val: &Value) -> Option<Range> {
             end.get("character")?.as_u64()? as u32,
         ),
     ))
+}
+
+fn current_host_project_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    if let Ok(projects) = host::projects() {
+        for p in projects {
+            if let Ok(r) = p.root() {
+                let clean = r.trim_end_matches('/').to_owned();
+                if !clean.is_empty() && !roots.contains(&clean) {
+                    roots.push(clean);
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn workspace_folder_json(path: &str) -> Value {
+    let clean = path.trim_end_matches('/');
+    let name = clean.rsplit('/').next().unwrap_or(clean);
+    json!({
+        "uri": path_to_file_uri(clean),
+        "name": name
+    })
 }
 
 pub fn path_to_file_uri(path: &str) -> String {
@@ -893,6 +1833,7 @@ pub(crate) mod tests {
                 "initialize",
                 "initialized",
                 "workspace/didChangeConfiguration",
+                "conversation/registerTools",
                 "textDocument/didOpen",
                 "textDocument/inlineCompletion",
                 "textDocument/inlineCompletion",
@@ -1133,7 +2074,8 @@ pub(crate) mod tests {
                 "{}{}{}",
                 frame(&json!({ "jsonrpc": "2.0", "id": 9999, "result": {} })),
                 frame(&json!({ "jsonrpc": "2.0", "id": 77, "method": "custom/unknown", "params": {} })),
-                frame(&json!({ "jsonrpc": "2.0", "id": 2, "result": { "ok": true } })),
+                // id 2 is the fire-and-forget `conversation/registerTools`, so the ping is id 3.
+                frame(&json!({ "jsonrpc": "2.0", "id": 3, "result": { "ok": true } })),
             ),
             stderr: String::new(),
             status: None,
@@ -1222,5 +2164,383 @@ pub(crate) mod tests {
         let mut server = CopilotServer::from_transport(transport).unwrap();
         let err = server.sign_out(None).unwrap_err();
         assert!(err.to_string().contains("exited with status 137"));
+    }
+
+    #[test]
+    fn lists_chat_models_and_streams_conversation_turns() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let transport = MockTransport::with_auto_reply(|msg, out| {
+            let Some(id) = msg.get("id").cloned() else {
+                return;
+            };
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "initialize" => {
+                    out.push_back(Ok(Chunk {
+                        stdout: frame(&json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                        stderr: String::new(),
+                        status: None,
+                    }));
+                }
+                "copilot/models/getModelMetadataList" => {
+                    out.push_back(Ok(Chunk {
+                        stdout: frame(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "models": [
+                                    {
+                                        "id": "gpt-4.1",
+                                        "name": "GPT-4.1",
+                                        "vendor": "Azure OpenAI",
+                                        "capabilities": { "type": "chat" },
+                                        "model_picker_enabled": true,
+                                        "model_picker_category": "versatile",
+                                        "model_picker_price_category": "medium",
+                                        "policy": { "state": "enabled" },
+                                        "billing": { "token_prices": { "default": { "input_price": 0, "output_price": 0 } } }
+                                    },
+                                    {
+                                        "id": "gpt-5.3-codex",
+                                        "name": "GPT-5.3-Codex",
+                                        "vendor": "OpenAI",
+                                        "capabilities": { "type": "chat" },
+                                        "model_picker_enabled": true,
+                                        "model_picker_category": "powerful",
+                                        "model_picker_price_category": "medium",
+                                        "billing": { "token_prices": { "default": { "input_price": 175, "output_price": 1400 } } }
+                                    },
+                                    {
+                                        "id": "hidden-model",
+                                        "name": "Hidden",
+                                        "capabilities": { "type": "chat" },
+                                        "model_picker_enabled": false,
+                                        "model_picker_category": "versatile",
+                                        "policy": { "state": "enabled" }
+                                    },
+                                    {
+                                        "id": "disabled-model",
+                                        "name": "Disabled",
+                                        "capabilities": { "type": "chat" },
+                                        "model_picker_enabled": true,
+                                        "model_picker_category": "powerful",
+                                        "policy": { "state": "disabled" }
+                                    }
+                                ]
+                            }
+                        })),
+                        stderr: String::new(),
+                        status: None,
+                    }));
+                }
+                "copilot/models" => {
+                    out.push_back(Ok(Chunk {
+                        stdout: frame(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": [
+                                { "id": "gpt-41-copilot", "modelName": "Completion Only", "scopes": ["completion"] },
+                                { "id": "auto", "modelName": "Auto", "scopes": ["chat-panel"], "isChatDefault": true }
+                            ]
+                        })),
+                        stderr: String::new(),
+                        status: None,
+                    }));
+                }
+                "conversation/create" => {
+                    let tok = msg["params"]["workDoneToken"].as_str().unwrap_or("");
+                    out.push_back(Ok(Chunk {
+                        stdout: format!(
+                            "{}{}{}{}",
+                            frame(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": tok, "value": {"kind": "begin"}}})),
+                            frame(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": tok, "value": {"kind": "report", "editAgentRounds": [{"roundId": 1, "reply": "Hel"}]}}})),
+                            frame(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": tok, "value": {"kind": "report", "reply": "lo!"}}})),
+                            frame(&json!({"jsonrpc": "2.0", "id": id, "result": {"conversationId": "conv-1", "modelName": "GPT-5.3-Codex"}})),
+                        ),
+                        stderr: String::new(),
+                        status: None,
+                    }));
+                }
+                "conversation/turn" => {
+                    let tok = msg["params"]["workDoneToken"].as_str().unwrap_or("");
+                    out.push_back(Ok(Chunk {
+                        stdout: format!(
+                            "{}{}",
+                            frame(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": tok, "value": {"kind": "report", "editAgentRounds": [{"roundId": 1, "reply": "Next"}]}}})),
+                            frame(&json!({"jsonrpc": "2.0", "id": id, "result": {"conversationId": "conv-1", "modelName": "GPT-5.3-Codex"}})),
+                        ),
+                        stderr: String::new(),
+                        status: None,
+                    }));
+                }
+                "conversation/destroy" => {
+                    out.push_back(Ok(Chunk {
+                        stdout: frame(&json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                        stderr: String::new(),
+                        status: None,
+                    }));
+                }
+                _ => {}
+            }
+        });
+        let mut server = CopilotServer::from_transport(transport.clone()).unwrap();
+
+        let models = server.list_chat_models(None).unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "auto");
+        assert_eq!(models[1].id, "gpt-4.1");
+        assert_eq!(models[1].price_label, "Free (0x)");
+        assert_eq!(models[2].id, "gpt-5.3-codex");
+        assert_eq!(models[2].price_label, "Med · 175/1400/1M");
+
+        let mut chunks = Vec::new();
+        let reply1 = server
+            .chat_send(None, "hi", "auto", None, |d| chunks.push(d.to_owned()))
+            .unwrap();
+        assert_eq!(reply1.conversation_id, "conv-1");
+        assert_eq!(reply1.model_name.as_deref(), Some("GPT-5.3-Codex"));
+        assert_eq!(reply1.text, "Hello!");
+        assert_eq!(chunks, vec!["Hel", "lo!"]);
+
+        let reply2 = server
+            .chat_send(Some("conv-1"), "more", "auto", None, |_| {})
+            .unwrap();
+        assert_eq!(reply2.text, "Next");
+
+        server.destroy_conversation("conv-1", None).unwrap();
+
+        // Fallback when model list is empty.
+        assert_eq!(parse_chat_models(&json!([])).len(), 1);
+        assert_eq!(parse_chat_models(&json!([]))[0].id, "auto");
+    }
+
+    #[test]
+    fn tool_confirmation_never_auto_accepts_and_progress_error_parsing() {
+        let host = openidea_plugin::mock::MockHost::install();
+        let ro = |path: &str| json!({ "name": "read_file", "input": { "filePath": path } });
+        let edit = json!({ "name": "insert_edit_into_file", "input": { "filePath": "/repo/a.go" } });
+        let term = json!({ "name": "run_in_terminal", "input": { "command": "rm -rf /" } });
+        // Terminal / unknown tools are refused in every mode, without prompting.
+        for mode in [ChatMode::Ask, ChatMode::Agent, ChatMode::Bypass] {
+            assert!(!tool_confirmation_allowed(mode, &term));
+            // Copilot credential files are never readable, even in Bypass.
+            assert!(!tool_confirmation_allowed(mode, &ro("/Users/x/.config/github-copilot/apps.json")));
+        }
+        // Ask: edits refused; sensitive reads need the user's OK.
+        assert!(!tool_confirmation_allowed(ChatMode::Ask, &edit));
+        host.answer_next_prompt(None);
+        assert!(!tool_confirmation_allowed(ChatMode::Ask, &ro("/etc/hosts")));
+        host.answer_next_prompt(Some(&["ok"]));
+        assert!(tool_confirmation_allowed(ChatMode::Ask, &ro("/etc/hosts")));
+        // Agent: edits pass here (the diff is confirmed when the client tool runs).
+        assert!(tool_confirmation_allowed(ChatMode::Agent, &edit));
+        // Bypass: read and edit without prompting.
+        assert!(tool_confirmation_allowed(ChatMode::Bypass, &edit));
+        assert!(tool_confirmation_allowed(ChatMode::Bypass, &ro("/etc/hosts")));
+
+        let tok = "t1";
+        assert_eq!(extract_progress_error(&json!({"token": tok, "value": {"kind": "end", "error": null}}), tok), None);
+        assert_eq!(extract_progress_error(&json!({"token": tok, "value": {"kind": "end", "error": {}}}), tok), None);
+        assert_eq!(extract_progress_error(&json!({"token": tok, "value": {"kind": "end"}}), tok), None);
+        assert_eq!(
+            extract_progress_error(&json!({"token": tok, "value": {"kind": "end", "error": {"message": "boom"}}}), tok).as_deref(),
+            Some("boom")
+        );
+        assert_eq!(extract_progress_error(&json!({"token": "other", "value": {"error": "x"}}), tok), None);
+    }
+
+    #[test]
+    fn client_file_tools_respect_mode_workspace_and_user_confirmation() {
+        let host = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "project.write"]);
+        host.set_project_root(Some("/repo"));
+        host.add_file("a.go", "package main\n");
+        let transport = MockTransport::with_auto_reply(|msg, out| {
+            if msg.get("method").and_then(Value::as_str) == Some("initialize") {
+                let id = msg["id"].as_i64().unwrap();
+                out.push_back(Ok(Chunk { stdout: frame(&json!({"jsonrpc":"2.0","id":id,"result":{}})), stderr: String::new(), status: None }));
+            }
+        });
+        let mut server = CopilotServer::from_transport(transport.clone()).unwrap();
+        assert!(transport.written_methods().contains(&"conversation/registerTools".to_owned()));
+
+        let edit = |path: &str, code: &str| json!({ "name": "insert_edit_into_file", "input": { "filePath": path, "code": code } });
+        let create = json!({ "name": "create_file", "input": { "filePath": "/repo/new.go", "content": "package new\n" } });
+
+        // Ask mode never writes.
+        server.set_test_state(ChatMode::Ask, &["/repo"]);
+        let (ok, msg) = server.run_client_tool_for_test(&edit("/repo/a.go", "package changed\n"));
+        assert!(!ok && msg.contains("Ask"));
+
+        // Agent: diff opened, user rejects -> nothing written.
+        server.set_test_state(ChatMode::Agent, &["/repo"]);
+        host.answer_next_prompt(None);
+        let (ok, msg) = server.run_client_tool_for_test(&edit("/repo/a.go", "package changed\n"));
+        assert!(!ok && msg.contains("rejected"));
+        assert_eq!(host.opened_diffs().len(), 1);
+        assert_eq!(host.opened_diffs()[0].0.left.as_deref(), Some("package main\n"));
+        assert_eq!(host.opened_diffs()[0].0.right.as_deref(), Some("package changed\n"));
+
+        // Agent: user accepts -> written; returns the new content to the model.
+        host.answer_next_prompt(Some(&["ok"]));
+        let (ok, msg) = server.run_client_tool_for_test(&edit("/repo/a.go", "package changed\n"));
+        assert!(ok);
+        assert_eq!(msg, "package changed\n");
+        assert_eq!(host::project_of("/repo/a.go").unwrap().read_file("/repo/a.go").unwrap(), "package changed\n");
+
+        // Bypass: creates without prompting (no queued answer, would be refused otherwise).
+        server.set_test_state(ChatMode::Bypass, &["/repo"]);
+        let (ok, _) = server.run_client_tool_for_test(&create);
+        assert!(ok);
+        assert_eq!(host::project_of("/repo/new.go").unwrap().read_file("/repo/new.go").unwrap(), "package new\n");
+
+        // Hard limits hold even in Bypass.
+        let (ok, msg) = server.run_client_tool_for_test(&edit("/etc/passwd", "x"));
+        assert!(!ok && msg.contains("outside"));
+        let (ok, _) = server.run_client_tool_for_test(&edit("/repo/.config/github-copilot/apps.json", "x"));
+        assert!(!ok);
+        let (ok, msg) = server.run_client_tool_for_test(&json!({ "name": "run_in_terminal", "input": { "command": "ls" } }));
+        assert!(!ok && msg.contains("not available"));
+    }
+
+    #[test]
+    fn chat_start_sends_mode_fields() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let transport = MockTransport::with_auto_reply(|msg, out| {
+            if msg.get("method").and_then(Value::as_str) == Some("initialize") {
+                let id = msg["id"].as_i64().unwrap();
+                out.push_back(Ok(Chunk { stdout: frame(&json!({"jsonrpc":"2.0","id":id,"result":{}})), stderr: String::new(), status: None }));
+            }
+        });
+        let mut server = CopilotServer::from_transport(transport.clone()).unwrap();
+        for (mode, chat_mode, confirm) in [
+            (ChatMode::Ask, "Ask", true),
+            (ChatMode::Agent, "Agent", true),
+            (ChatMode::Bypass, "Agent", false),
+        ] {
+            server.chat_start(None, &[], "hi", "auto", mode).unwrap();
+            let last = transport.state.borrow().written.last().cloned().unwrap();
+            assert_eq!(last["params"]["chatMode"], chat_mode);
+            assert_eq!(last["params"]["needToolCallConfirmation"], confirm);
+        }
+        assert_eq!(ChatMode::parse("bypass"), ChatMode::Bypass);
+        assert_eq!(ChatMode::parse("junk"), ChatMode::Ask);
+    }
+
+    /// Real `copilot-language-server` end-to-end check of the three chat modes.
+    /// Needs the binary on PATH and a signed-in account, so it only runs on demand:
+    /// `COPILOT_E2E_DIR=/abs/dir cargo test e2e_real_server -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn e2e_real_server_modes_edit_files() {
+        use std::io::{Read, Write};
+        use std::process::{Command as Proc, Stdio};
+        use std::sync::{Arc, Mutex};
+
+        struct ProcTransport {
+            child: std::process::Child,
+            out: Arc<Mutex<Vec<u8>>>,
+        }
+        impl ProcTransport {
+            fn take(&mut self) -> Chunk {
+                let mut buf = self.out.lock().unwrap();
+                // Only hand over complete UTF-8 so multibyte chars are never split.
+                let valid = match std::str::from_utf8(&buf) {
+                    Ok(_) => buf.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                let bytes: Vec<u8> = buf.drain(..valid).collect();
+                let status = self.child.try_wait().ok().flatten().and_then(|s| s.code());
+                Chunk { stdout: String::from_utf8(bytes).unwrap(), stderr: String::new(), status }
+            }
+        }
+        impl Transport for ProcTransport {
+            fn write(&mut self, text: &str) -> Result<(), Error> {
+                let stdin = self.child.stdin.as_mut().unwrap();
+                stdin.write_all(text.as_bytes()).map_err(|e| Error::Failed(e.to_string()))?;
+                stdin.flush().map_err(|e| Error::Failed(e.to_string()))
+            }
+            fn poll(&mut self, _max: u32) -> Result<Chunk, Error> {
+                Ok(self.take())
+            }
+            fn wait(&mut self, ms: u32) -> Result<Chunk, Error> {
+                std::thread::sleep(Duration::from_millis(ms as u64));
+                Ok(self.take())
+            }
+            fn kill(&mut self) -> Result<(), Error> {
+                let _ = self.child.kill();
+                Ok(())
+            }
+        }
+
+        let dir = std::env::var("COPILOT_E2E_DIR").expect("set COPILOT_E2E_DIR to an absolute scratch dir");
+        let original = "package main\n\nfunc add(a, b int) int {\n\treturn a + b\n}\n";
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(format!("{dir}/math.go"), original).unwrap();
+
+        let host = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "project.write"]);
+        host.set_project_root(Some(&dir));
+        host.add_file("math.go", original);
+
+        let mut child = Proc::new("copilot-language-server")
+            .arg("--stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("copilot-language-server on PATH");
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut stdout = child.stdout.take().unwrap();
+        let sink = out.clone();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 65536];
+            while let Ok(n) = stdout.read(&mut b) {
+                if n == 0 { break; }
+                sink.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+        });
+        let mut server = CopilotServer::from_transport(ProcTransport { child, out }).unwrap();
+        server.sync_workspace_folders(&[dir.clone()]);
+
+        let file = format!("{dir}/math.go");
+        let read_mock = || host::project_of(&file).unwrap().read_file(&file).unwrap();
+        let ask = format!(
+            "In {file} add a Go function `sub(a, b int) int` that returns a - b. Edit the file directly with your file editing tool; do not just show code."
+        );
+        let mut run = |mode: ChatMode| -> String {
+            let mut pending = server.chat_start(None, &[], &ask, "auto", mode).unwrap();
+            let start = Instant::now();
+            loop {
+                match server.chat_poll(&mut pending).unwrap() {
+                    ChatPollOutcome::Done { reply, .. } => return reply.text,
+                    ChatPollOutcome::Pending { .. } => {
+                        assert!(start.elapsed() < Duration::from_secs(150), "chat timed out");
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+        };
+
+        // Ask: must not write.
+        let r = run(ChatMode::Ask);
+        eprintln!("[ask] {}", r.chars().take(160).collect::<String>());
+        assert_eq!(read_mock(), original, "Ask mode must never write");
+
+        // Agent + user rejects the diff: must not write, but a diff must have been shown.
+        host.answer_next_prompt(None);
+        let r = run(ChatMode::Agent);
+        eprintln!("[agent-reject] {}", r.chars().take(160).collect::<String>());
+        assert_eq!(read_mock(), original, "rejected Agent edit must not be written");
+        assert!(!host.opened_diffs().is_empty(), "Agent mode must show a diff before writing");
+
+        // Bypass: must write without prompting.
+        let r = run(ChatMode::Bypass);
+        eprintln!("[bypass] {}", r.chars().take(160).collect::<String>());
+        let after = read_mock();
+        eprintln!("[bypass file]\n{after}");
+        assert!(after.contains("func sub("), "Bypass mode should have written the edit");
+        assert!(after.contains("func add("), "existing code must be preserved");
+        server.shutdown();
     }
 }
