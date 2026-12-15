@@ -811,6 +811,7 @@
       let modelMap = new Map();
       let attachedContexts = [];
       let sessionsList = [];
+      let activeSessionId = null;
       let mentionFiles = [];
       let mentionIndex = 0;
       let mentionRange = null;
@@ -1386,6 +1387,12 @@
           model: modelSelect.value || "auto",
           mode: modeSelect.value || "ask",
           includeContext: attachedContexts.length > 0,
+          sessionId: activeSessionId,
+          contexts: attachedContexts.map((c) => ({
+            path: c.path,
+            startLine: c.start_line,
+            endLine: c.end_line,
+          })),
         });
       }
 
@@ -1607,6 +1614,7 @@
             sessionsList = msg.sessions;
             renderHistoryPanel();
           }
+          activeSessionId = msg.activeSessionId || null;
           streamingEl = null;
           streamingText = "";
           messagesEl.innerHTML = "";
@@ -1645,7 +1653,21 @@
         } else if (msg.type === "mode") {
           applyMode(msg.mode);
         } else if (msg.type === "sessions") {
+          const prevSessionId = activeSessionId;
           sessionsList = Array.isArray(msg.sessions) ? msg.sessions : [];
+          if ("activeSessionId" in msg) {
+            activeSessionId = msg.activeSessionId || null;
+          }
+          // If the session currently displayed in this WebView was deleted (e.g. after idle-reclaim
+          // or from another view), clear the stale message DOM.
+          if (prevSessionId && !sessionsList.some((s) => s.id === prevSessionId)) {
+            streamingEl = null;
+            streamingText = "";
+            setBusy(false);
+            messagesEl.innerHTML = "";
+            messagesEl.appendChild(emptyEl);
+            emptyEl.style.display = "";
+          }
           renderHistoryPanel();
         } else if (msg.type === "models") {
           setModels(msg.models, msg.selectedModel);
@@ -1687,6 +1709,7 @@
           streamingEl = null;
           setBusy(false);
         } else if (msg.type === "cleared") {
+          activeSessionId = null;
           streamingEl = null;
           streamingText = "";
           setBusy(false);

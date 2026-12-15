@@ -437,7 +437,7 @@ impl<T: Transport> CopilotPlugin<T> {
 
     fn start_chat_request(
         &mut self,
-        roots: &[String],
+        roots: Option<&[String]>,
         prior_turns: &[(String, String)],
         prompt: &str,
         model: &str,
@@ -454,7 +454,9 @@ impl<T: Transport> CopilotPlugin<T> {
                 .as_ref()
                 .map(|_| (prior_turns.to_vec(), prompt.to_owned(), model.to_owned()));
             let server = self.server.as_mut().expect("server initialized");
-            server.sync_workspace_folders(roots);
+            if let Some(r) = roots {
+                server.sync_workspace_folders(r);
+            }
             match server.chat_start(live_cid.as_deref(), prior_turns, prompt, model, self.chat_mode) {
                 Ok(p) => return Ok(p),
                 Err(e) if attempt == 0 && Self::is_dead_process_error(&e) => {
@@ -728,18 +730,66 @@ impl<T: Transport> CopilotPlugin<T> {
         &mut self,
         text: &str,
         model: Option<&str>,
+        mode: Option<&str>,
         include_context: bool,
+        session_id: Option<&str>,
+        client_contexts: &[(String, Option<u32>, Option<u32>)],
         ctx: &Invocation,
     ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
+        // If OpenIDEA idle-reclaimed the plugin while the WebView stayed open (or a view
+        // sent a message for a different saved session), rehydrate that session from storage.
+        if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+            if self.active_session_id.as_deref() != Some(sid) {
+                self.load_sessions_once();
+                if let Some(sess) = self.sessions.iter().find(|s| s.id == sid).cloned() {
+                    self.active_session_id = Some(sess.id);
+                    self.chat_conversation_id = sess.conversation_id;
+                    self.conversation_epoch = sess.live_epoch;
+                    self.chat_history = sess.messages;
+                    self.chat_model = sess.model;
+                    if mode.is_none() {
+                        self.chat_mode = sess.mode;
+                    }
+                    host::log(
+                        LogLevel::Info,
+                        &format!(
+                            "[copilot] rehydrated session {sid} ({} msgs)",
+                            self.chat_history.len()
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(m) = mode {
+            self.set_chat_mode(ChatMode::parse(m));
+        }
+        if self.chat_models.is_empty() {
+            if let Ok(Some(cached)) = host::storage::get(STORAGE_MODELS_KEY) {
+                if let Ok(models) = serde_json::from_str::<Vec<ChatModel>>(&cached) {
+                    if !models.is_empty() {
+                        self.chat_models = models;
+                        self.models_loaded = true;
+                    }
+                }
+            }
+        }
         if let Some(m) = model.filter(|m| !m.is_empty()) {
             self.chat_model = m.to_owned();
         }
         self.normalize_selected_model();
         let active_model = self.chat_model.clone();
+
+        // Rehydrate top-bar attached files if the plugin was idle-reclaimed while the WebView
+        // still displayed attached context chips.
+        if include_context && self.attached_contexts.is_empty() && !client_contexts.is_empty() {
+            for (path, sl, el) in client_contexts {
+                self.handle_attach_file(path, *sl, *el, ctx);
+            }
+        }
 
         // Capture prior completed (user, assistant) turns before pushing the new user message,
         // in case we need to re-create a conversation after an IDE or language server restart.
@@ -823,7 +873,7 @@ impl<T: Transport> CopilotPlugin<T> {
         }));
 
         let roots = collect_project_roots(ctx);
-        match self.start_chat_request(&roots, &prior_turns, &prompt, &active_model) {
+        match self.start_chat_request(Some(&roots), &prior_turns, &prompt, &active_model) {
             Ok(pending) => {
                 self.active_chat = Some(pending);
                 // Immediately poll once in case data arrived synchronously, then schedule timer.
@@ -912,7 +962,7 @@ impl<T: Transport> CopilotPlugin<T> {
                     self.conversation_epoch = 0;
                     if let Some((prior, prompt, model)) = self.retry_payload.take() {
                         host::log(LogLevel::Info, "[copilot] conversation expired; recreating with history");
-                        match self.start_chat_request(&[], &prior, &prompt, &model) {
+                        match self.start_chat_request(None, &prior, &prompt, &model) {
                             Ok(p) => {
                                 self.active_chat = Some(p);
                                 self.poll_active_chat();
@@ -1366,14 +1416,27 @@ impl<T: Transport + 'static> Views for CopilotPlugin<T> {
                 "send" => {
                     let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
                     let model = msg.get("model").and_then(Value::as_str);
+                    let mode = msg.get("mode").and_then(Value::as_str);
                     let include_ctx = msg
                         .get("includeContext")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if let Some(m) = msg.get("mode").and_then(Value::as_str) {
-                        self.set_chat_mode(ChatMode::parse(m));
-                    }
-                    self.handle_chat_send(text, model, include_ctx, ctx);
+                    let session_id = msg.get("sessionId").and_then(Value::as_str);
+                    let client_contexts: Vec<(String, Option<u32>, Option<u32>)> = msg
+                        .get("contexts")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    let p = item.get("path").and_then(Value::as_str)?.to_owned();
+                                    let sl = item.get("startLine").and_then(Value::as_u64).map(|v| v as u32);
+                                    let el = item.get("endLine").and_then(Value::as_u64).map(|v| v as u32);
+                                    Some((p, sl, el))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.handle_chat_send(text, model, mode, include_ctx, session_id, &client_contexts, ctx);
                 }
                 "stop" => self.handle_chat_stop(),
                 "new-chat" => self.handle_chat_new(),
@@ -1485,7 +1548,9 @@ fn build_prior_turns(history: &[ChatMessage]) -> Vec<(String, String)> {
             pending_user = Some(m.text.clone());
         } else if m.role == "assistant" {
             if let Some(req) = pending_user.take() {
-                turns.push((req, m.text.clone()));
+                if !m.text.trim().is_empty() {
+                    turns.push((req, m.text.clone()));
+                }
             }
         }
     }
@@ -2898,5 +2963,77 @@ mod tests {
         let mut reloaded = CopilotPlugin::with_factory(mock_mode_server);
         reloaded.activate(&host.context("badjacky.copilot")).unwrap();
         assert_eq!(reloaded.chat_mode, ChatMode::Bypass);
+    }
+
+    #[test]
+    fn idle_reclaimed_plugin_rehydrates_session_history_from_session_id() {
+        let host = MockHost::install();
+        fn mock_turns_server() -> Result<CopilotServer<MockTransport>, Error> {
+            let transport = MockTransport::with_auto_reply(|msg, out| {
+                let id = msg.get("id").and_then(Value::as_i64).unwrap_or(0);
+                let tok = msg["params"]["workDoneToken"].as_str().unwrap_or("").to_owned();
+                let push = |out: &mut std::collections::VecDeque<Result<Chunk, Error>>, s: String| {
+                    out.push_back(Ok(Chunk { stdout: s, stderr: String::new(), status: None }));
+                };
+                match msg.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => push(out, frame(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))),
+                    "conversation/create" => {
+                        let turns = msg["params"]["turns"].as_array().cloned().unwrap_or_default();
+                        let summary = turns
+                            .iter()
+                            .map(|t| format!("{}->{}", t["request"].as_str().unwrap_or(""), t["response"].as_str().unwrap_or("-")))
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        push(out, format!(
+                            "{}{}",
+                            frame(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": tok, "value": {"kind": "report", "reply": summary}}})),
+                            frame(&json!({"jsonrpc": "2.0", "id": id, "result": {"conversationId": format!("c-{id}")}})),
+                        ));
+                    }
+                    _ => {}
+                }
+            });
+            CopilotServer::from_transport(transport)
+        }
+
+        // Turn 1 in original plugin instance.
+        let mut plugin = CopilotPlugin::with_factory(mock_turns_server);
+        plugin.activate(&host.context("badjacky.copilot")).unwrap();
+        plugin.handle(
+            CHAT_VIEW_ID,
+            ViewEvent::Message(r#"{"type":"send","text":"Q1","model":"auto","includeContext":false}"#.into()),
+            &host.invocation(),
+        ).unwrap();
+        let sid = plugin.active_session_id.clone().expect("session saved");
+        assert_eq!(plugin.chat_history.len(), 2);
+
+        // Simulate OpenIDEA idle-reclaiming the WASM plugin while WebView stays open:
+        // brand-new plugin instance receives `send` with `sessionId` directly (no `ready` event).
+        let mut reclaimed = CopilotPlugin::with_factory(mock_turns_server);
+        reclaimed.activate(&host.context("badjacky.copilot")).unwrap();
+        reclaimed.handle(
+            CHAT_VIEW_ID,
+            ViewEvent::Message(json!({
+                "type": "send",
+                "text": "Q2",
+                "model": "auto",
+                "includeContext": false,
+                "sessionId": sid
+            }).to_string()),
+            &host.invocation(),
+        ).unwrap();
+
+        assert_eq!(reclaimed.active_session_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(reclaimed.chat_history.len(), 4);
+        assert_eq!(reclaimed.chat_history.last().unwrap().text, "Q1->Q1->-|Q2->-");
+
+        // build_prior_turns skips empty assistant replies without mis-pairing earlier user turns.
+        let turns = build_prior_turns(&[
+            ChatMessage { role: "user".into(), text: "empty-turn".into(), model: None, credits: None },
+            ChatMessage { role: "assistant".into(), text: "   ".into(), model: None, credits: None },
+            ChatMessage { role: "user".into(), text: "good-q".into(), model: None, credits: None },
+            ChatMessage { role: "assistant".into(), text: "good-a".into(), model: None, credits: None },
+        ]);
+        assert_eq!(turns, vec![("good-q".into(), "good-a".into())]);
     }
 }

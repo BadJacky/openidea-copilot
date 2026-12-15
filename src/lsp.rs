@@ -492,8 +492,9 @@ impl<T: Transport> CopilotServer<T> {
         host::log(
             LogLevel::Info,
             &format!(
-                "[copilot] chat_start method={method} model={model} mode={} id={req_id} workspaces={:?}",
+                "[copilot] chat_start method={method} model={model} mode={} prior_turns={} id={req_id} workspaces={:?}",
                 mode.as_str(),
+                prior_turns.len(),
                 self.workspace_folders
             ),
         );
@@ -1086,6 +1087,9 @@ impl<T: Transport> CopilotServer<T> {
     }
 
     fn is_inside_workspace(&self, path: &str) -> bool {
+        if path.split(['/', '\\']).any(|seg| seg == "..") {
+            return false;
+        }
         self.workspace_folders
             .iter()
             .any(|root| path.starts_with(&format!("{}/", root.trim_end_matches('/'))))
@@ -1093,7 +1097,8 @@ impl<T: Transport> CopilotServer<T> {
 }
 
 fn is_credential_path(path: &str) -> bool {
-    path.contains("/github-copilot/") || path.ends_with("/github-copilot")
+    path.split(['/', '\\'])
+        .any(|seg| seg.eq_ignore_ascii_case("github-copilot"))
 }
 
 /// Shows the edit in the diff viewer and asks the user to apply it.

@@ -1,11 +1,11 @@
 id = "badjacky.copilot"
 name = "GitHub Copilot"
-version = "0.2.0"
+version = "0.2.1"
 description = "GitHub Copilot inline code completions and Copilot Chat (sidebar & popup) via the official @github/copilot-language-server (Zed-style LSP architecture)."
 authors = ["BadJacky"]
 homepage = "https://github.com/BadJacky/openidea-copilot"
 license = "MIT"
-change-notes = "0.2.0 — Add Copilot Chat sidebar and quick popup dialog with streaming Markdown, stop button, Ask / Agent / Bypass permission modes (Agent edits shown as a diff and confirmed), persisted conversation history, workspace-aware search, inline @file:line pills with click-to-jump, and model/pricing selector. 0.1.1 — Fix Sign Out false success and harden process recovery. 0.1.0 — Initial release."
+change-notes = "0.2.1 — Preserve multi-turn chat history, model/mode, and attached file context when OpenIDEA idle-reclaims the plugin; skip empty assistant turns on session replay and harden workspace path checks. 0.2.0 — Add Copilot Chat sidebar and quick popup dialog with streaming Markdown, stop button, Ask / Agent / Bypass permission modes (Agent edits shown as a diff and confirmed), persisted conversation history, workspace-aware search, inline @file:line pills with click-to-jump, and model/pricing selector. 0.1.1 — Fix Sign Out false success and harden process recovery. 0.1.0 — Initial release."
 categories = ["ai"]
 icon = "icon.svg"
 engines.openidea = "^1.21"
