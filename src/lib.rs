@@ -53,6 +53,15 @@ struct ChatSession {
     updated_seq: u64,
 }
 
+struct ClientContextRef {
+    path: String,
+    language: Option<String>,
+    is_selection: bool,
+    snippet: Option<String>,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct EditorContext {
     path: String,
@@ -733,7 +742,7 @@ impl<T: Transport> CopilotPlugin<T> {
         mode: Option<&str>,
         include_context: bool,
         session_id: Option<&str>,
-        client_contexts: &[(String, Option<u32>, Option<u32>)],
+        client_contexts: &[ClientContextRef],
         ctx: &Invocation,
     ) {
         let trimmed = text.trim();
@@ -783,11 +792,46 @@ impl<T: Transport> CopilotPlugin<T> {
         self.normalize_selected_model();
         let active_model = self.chat_model.clone();
 
-        // Rehydrate top-bar attached files if the plugin was idle-reclaimed while the WebView
-        // still displayed attached context chips.
+        // Rehydrate top-bar attached files/selections if the plugin was idle-reclaimed while the
+        // WebView still displayed attached context chips. Selections must ONLY be restored from
+        // their exact approved snippet (never by re-reading surrounding lines from disk).
         if include_context && self.attached_contexts.is_empty() && !client_contexts.is_empty() {
-            for (path, sl, el) in client_contexts {
-                self.handle_attach_file(path, *sl, *el, ctx);
+            let mut dropped_selection = false;
+            for item in client_contexts {
+                if item.is_selection {
+                    if let Some(ref raw_snippet) = item.snippet {
+                        let snippet = truncate_chars(raw_snippet, MAX_CONTEXT_CHARS);
+                        if !snippet.trim().is_empty() {
+                            let language = item
+                                .language
+                                .clone()
+                                .filter(|l| !l.is_empty())
+                                .unwrap_or_else(|| guess_language_from_path(&item.path).to_owned());
+                            self.context_dismissed = false;
+                            self.upsert_attached_context(EditorContext {
+                                path: item.path.clone(),
+                                language,
+                                snippet,
+                                is_selection: true,
+                                start_line: item.start_line,
+                                end_line: item.end_line,
+                                auto: false,
+                            });
+                            continue;
+                        }
+                    }
+                    dropped_selection = true;
+                } else {
+                    self.handle_attach_file(&item.path, item.start_line, item.end_line, ctx);
+                }
+            }
+            self.push_contexts_to_ui();
+            if dropped_selection {
+                host::notify(
+                    NotificationLevel::Warning,
+                    "GitHub Copilot",
+                    "Previously selected code could not be restored exactly after reload; please reselect and reattach it if needed.",
+                );
             }
         }
 
@@ -1422,16 +1466,30 @@ impl<T: Transport + 'static> Views for CopilotPlugin<T> {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let session_id = msg.get("sessionId").and_then(Value::as_str);
-                    let client_contexts: Vec<(String, Option<u32>, Option<u32>)> = msg
+                    let client_contexts: Vec<ClientContextRef> = msg
                         .get("contexts")
                         .and_then(Value::as_array)
                         .map(|arr| {
                             arr.iter()
                                 .filter_map(|item| {
-                                    let p = item.get("path").and_then(Value::as_str)?.to_owned();
-                                    let sl = item.get("startLine").and_then(Value::as_u64).map(|v| v as u32);
-                                    let el = item.get("endLine").and_then(Value::as_u64).map(|v| v as u32);
-                                    Some((p, sl, el))
+                                    let path = item.get("path").and_then(Value::as_str)?.to_owned();
+                                    let language = item.get("language").and_then(Value::as_str).map(ToOwned::to_owned);
+                                    let is_selection = item
+                                        .get("isSelection")
+                                        .or_else(|| item.get("is_selection"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    let snippet = item.get("snippet").and_then(Value::as_str).map(ToOwned::to_owned);
+                                    let start_line = item.get("startLine").and_then(Value::as_u64).map(|v| v as u32);
+                                    let end_line = item.get("endLine").and_then(Value::as_u64).map(|v| v as u32);
+                                    Some(ClientContextRef {
+                                        path,
+                                        language,
+                                        is_selection,
+                                        snippet,
+                                        start_line,
+                                        end_line,
+                                    })
                                 })
                                 .collect()
                         })
@@ -3035,5 +3093,94 @@ mod tests {
             ChatMessage { role: "assistant".into(), text: "good-a".into(), model: None, credits: None },
         ]);
         assert_eq!(turns, vec![("good-q".into(), "good-a".into())]);
+    }
+
+    #[test]
+    fn idle_reclaimed_selection_preserves_exact_snippet_and_never_reads_surrounding_lines() {
+        let host = MockHost::install();
+        host.set_project_root(Some("/repo"));
+        host.add_file(
+            "secret.go",
+            "const UNSELECTED_PREFIX = 1; const SELECTED_ONLY = 2; const UNSELECTED_SUFFIX = 3;\nconst NEIGHBOR_LINE = 4;\n",
+        );
+
+        fn mock_echo_prompt_server() -> Result<CopilotServer<MockTransport>, Error> {
+            let transport = MockTransport::with_auto_reply(|msg, out| {
+                let id = msg.get("id").and_then(Value::as_i64).unwrap_or(0);
+                let tok = msg["params"]["workDoneToken"].as_str().unwrap_or("").to_owned();
+                let push = |out: &mut std::collections::VecDeque<Result<Chunk, Error>>, s: String| {
+                    out.push_back(Ok(Chunk { stdout: s, stderr: String::new(), status: None }));
+                };
+                match msg.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => push(out, frame(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))),
+                    "conversation/create" => {
+                        let req = msg["params"]["turns"]
+                            .as_array()
+                            .and_then(|a| a.last())
+                            .and_then(|t| t["request"].as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        push(out, format!(
+                            "{}{}",
+                            frame(&json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": tok, "value": {"kind": "report", "reply": req}}})),
+                            frame(&json!({"jsonrpc": "2.0", "id": id, "result": {"conversationId": format!("c-{id}")}})),
+                        ));
+                    }
+                    _ => {}
+                }
+            });
+            CopilotServer::from_transport(transport)
+        }
+
+        // 1. Recreated plugin instance receives exact selection snippet -> sends ONLY selected text.
+        let mut reclaimed = CopilotPlugin::with_factory(mock_echo_prompt_server);
+        reclaimed.activate(&host.context("badjacky.copilot")).unwrap();
+        reclaimed.handle(
+            CHAT_VIEW_ID,
+            ViewEvent::Message(json!({
+                "type": "send",
+                "text": "Explain selection",
+                "model": "auto",
+                "includeContext": true,
+                "contexts": [{
+                    "path": "/repo/secret.go",
+                    "language": "go",
+                    "isSelection": true,
+                    "snippet": "const SELECTED_ONLY = 2;",
+                    "startLine": 1,
+                    "endLine": 1
+                }]
+            }).to_string()),
+            &host.invocation(),
+        ).unwrap();
+        let sent_prompt = &reclaimed.chat_history.last().unwrap().text;
+        assert!(sent_prompt.contains("const SELECTED_ONLY = 2;"));
+        assert!(!sent_prompt.contains("UNSELECTED_PREFIX"));
+        assert!(!sent_prompt.contains("UNSELECTED_SUFFIX"));
+        assert!(!sent_prompt.contains("NEIGHBOR_LINE"));
+
+        // 2. Recreated plugin instance receives isSelection=true WITHOUT snippet -> drops it instead of reading disk.
+        let mut reclaimed_no_snippet = CopilotPlugin::with_factory(mock_echo_prompt_server);
+        reclaimed_no_snippet.activate(&host.context("badjacky.copilot")).unwrap();
+        reclaimed_no_snippet.handle(
+            CHAT_VIEW_ID,
+            ViewEvent::Message(json!({
+                "type": "send",
+                "text": "Explain selection",
+                "model": "auto",
+                "includeContext": true,
+                "contexts": [{
+                    "path": "/repo/secret.go",
+                    "isSelection": true,
+                    "startLine": 1,
+                    "endLine": 1
+                }]
+            }).to_string()),
+            &host.invocation(),
+        ).unwrap();
+        let sent_prompt2 = &reclaimed_no_snippet.chat_history.last().unwrap().text;
+        assert!(!sent_prompt2.contains("UNSELECTED_PREFIX"));
+        assert!(!sent_prompt2.contains("NEIGHBOR_LINE"));
+        assert!(reclaimed_no_snippet.attached_contexts.is_empty());
     }
 }

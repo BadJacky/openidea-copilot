@@ -1390,6 +1390,9 @@
           sessionId: activeSessionId,
           contexts: attachedContexts.map((c) => ({
             path: c.path,
+            language: c.language,
+            isSelection: Boolean(c.is_selection),
+            snippet: c.is_selection ? c.snippet : undefined,
             startLine: c.start_line,
             endLine: c.end_line,
           })),
